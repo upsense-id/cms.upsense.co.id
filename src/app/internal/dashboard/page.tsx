@@ -5,7 +5,7 @@ import { adminPage } from "@/auth/admin";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { contentKinds } from "@/content/kinds";
-import { database } from "@/db/client";
+import { database, queryRows } from "@/db/client";
 import { blogPosts, caseStudies, services } from "@/db/schema";
 import { ContentStatus } from "../content/content-status";
 
@@ -19,10 +19,10 @@ export default async function DashboardPage() {
   const canCase = access.hasPermission("case-study.manage");
   const canService = access.hasPermission("service.manage");
   const db = database();
-  const { rows: [totals] } = await db.execute<{ blog: number; studies: number; services: number }>(sql`
-    select (select count(*)::int from ${blogPosts}) as blog,
-           (select count(*)::int from ${caseStudies}) as studies,
-           (select count(*)::int from ${services}) as services
+  const [totals] = await queryRows<{ blog: number; studies: number; services: number }>(db, sql`
+    select (select count(*) from ${blogPosts}) as blog,
+           (select count(*) from ${caseStudies}) as studies,
+           (select count(*) from ${services}) as services
   `);
   const stats = [
     { label: "Artikel blog", total: totals.blog, Icon: BookOpenText },
@@ -30,18 +30,18 @@ export default async function DashboardPage() {
     { label: "Layanan", total: totals.services, Icon: Shapes },
   ];
   const canEdit = canBlog || canCase || canService;
-  const recent = canEdit ? (await db.execute<{
+  const recent = canEdit ? await queryRows<{
     kind: "blog" | "caseStudy" | "service"; id: string; title: string; status: string; modified: string | Date | null;
-  }>(sql`
-    select 'blog' as kind, id, title, status, coalesce(updated_at, created_at) as modified from ${blogPosts} where ${canBlog}
+  }>(db, sql`
+    select 'blog' as kind, id, title, status, date_format(coalesce(updated_at, created_at), '%Y-%m-%dT%H:%i:%s.%fZ') as modified from ${blogPosts} where ${canBlog}
     union all
-    select 'caseStudy', id, title, status, coalesce(updated_at, created_at) from ${caseStudies} where ${canCase}
+    select 'caseStudy', id, title, status, date_format(coalesce(updated_at, created_at), '%Y-%m-%dT%H:%i:%s.%fZ') from ${caseStudies} where ${canCase}
     union all
-    select 'service', id, title, case when is_active then 'published' else 'draft' end, coalesce(updated_at, created_at)
+    select 'service', id, title, case when is_active then 'published' else 'draft' end, date_format(coalesce(updated_at, created_at), '%Y-%m-%dT%H:%i:%s.%fZ')
       from ${services} where ${canService}
-    order by modified desc nulls last, kind, id
+    order by modified desc, kind, id
     limit 7
-  `)).rows : [];
+  `) : [];
 
   return <div className="page-stack">
     <div className="page-heading">

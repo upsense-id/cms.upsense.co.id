@@ -1,5 +1,5 @@
 import nextEnv from "@next/env";
-import { connectDatabase } from "../src/db/client";
+import { connectDatabase, databaseUrl } from "../src/db/client";
 import { importMenus, replaceAccess } from "../src/db/import-access";
 
 async function main() {
@@ -8,8 +8,7 @@ async function main() {
     throw new Error("Pipe an access snapshot to npm run db:import-access -- replace or -- menus.");
   }
   nextEnv.loadEnvConfig(process.cwd());
-  const url = process.env.DATABASE_URL;
-  if (!url) throw new Error("DATABASE_URL is required");
+  const url = databaseUrl();
 
   process.stdin.setEncoding("utf8");
   let raw = "";

@@ -57,7 +57,7 @@ export async function verifyMediaAndAi(cms: string, databaseUrl: string, cookie:
     BLOB_READ_WRITE_TOKEN: "vercel_blob_rw_teststore_unit-test-secret",
     VERCEL_BLOB_API_URL: "http://127.0.0.1:" + (blobApi.address() as AddressInfo).port,
     AI_PROVIDER_ORIGINS: "https://provider.example.test,https://another.example.test",
-    CMS_AI_KEY: Buffer.alloc(32, 7).toString("base64"),
+    LARAVEL_APP_KEY: "base64:" + Buffer.alloc(32, 7).toString("base64"),
   };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -158,8 +158,8 @@ export async function verifyMediaAndAi(cms: string, databaseUrl: string, cookie:
       { name: "Manage users", slug: "user.manage" },
       { name: "Manage services", slug: "service.manage" },
       { name: "Manage case studies", slug: "case-study.manage" },
-    ]).returning({ permissionId: permissions.id });
-    await db.insert(permissionRoles).values(grants.map((grant) => ({ ...grant, roleId: 1 })));
+    ]).$returningId();
+    await db.insert(permissionRoles).values(grants.map((grant) => ({ permissionId: grant.id, roleId: 1 })));
 
     for (const [kind, id, previous, publicPath, field] of [
       ["service", "service-2", "services/alpha.png", "/api/services", "icon"],
@@ -252,7 +252,7 @@ export async function verifyMediaAndAi(cms: string, databaseUrl: string, cookie:
     const [dated] = await db.select().from(blogPosts).where(eq(blogPosts.id, datedId));
     assert.equal(dated.status, "draft");
     assert.equal(dated.featured, true);
-    assert.equal(new Date(dated.published_at!).toISOString(), planned.published_at);
+    assert.equal(new Date(dated.published_at!.replace(" ", "T") + "Z").toISOString(), planned.published_at);
     await expectStatus(await fetch(cms + "/api/blog-posts/draf-terjadwal"), 404);
     await expectStatus(await call("/api/admin/ai", "DELETE", { id }), 200);
   } finally {

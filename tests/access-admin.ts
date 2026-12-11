@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { exportAccess } from "../src/db/export";
 import { importMenus, replaceAccess } from "../src/db/import-access";
 import { connectDatabase } from "../src/db/client";
-import { accounts, permissions, permissionRoles, roleUsers, users } from "../src/db/access-schema";
+import { permissions, permissionRoles, roleUsers, users } from "../src/db/access-schema";
 
 export async function verifyAccessAdmin(origin: string, url: string, cookie: string, credentials: { email: string; password: string }) {
   const { db, pool } = connectDatabase(url);
@@ -44,9 +44,9 @@ export async function verifyAccessAdmin(origin: string, url: string, cookie: str
   const passwordData = { current_password: credentials.password, password: nextPassword, password_confirmation: nextPassword };
 
   try {
-    const [menuManage] = await db.insert(permissions).values({ name: "Manage menus", slug: "menu.manage" }).returning();
+    const [menuManage] = await db.insert(permissions).values({ name: "Manage menus", slug: "menu.manage" }).$returningId();
     await db.insert(permissionRoles).values({ roleId: 1, permissionId: menuManage.id });
-    await db.insert(roleUsers).values({ userId: "7", roleId: 2 });
+    await db.insert(roleUsers).values({ userId: 7, roleId: 2 });
     const initial = await exportAccess(db);
     // The menus-only cutover can run against an existing Next.js database with live sessions.
     const imported = { ...initial,
@@ -60,10 +60,8 @@ export async function verifyAccessAdmin(origin: string, url: string, cookie: str
     assert.equal(firstDashboard.status, 200);
     assert.match(await firstDashboard.text(), /<a\b[^>]*href="\/internal\/content\/blog\?source=menu"[^>]*>(?:(?!<\/a>)[\s\S])*Legacy blog<\/span>/);
 
-    const restricted = { id: "8", name: "Dashboard Reader", email: "reader@example.test" };
-    await db.insert(users).values(restricted);
-    await db.insert(accounts).values({ id: restricted.id, userId: restricted.id, providerId: "credential",
-      accountId: restricted.id, password: initial.users[0].password });
+    const restricted = { id: 8, name: "Dashboard Reader", email: "reader@example.test" };
+    await db.insert(users).values({ ...restricted, password: initial.users[0].password });
     await db.insert(roleUsers).values({ userId: restricted.id, roleId: 2 });
     const limitedCookie = await signIn(restricted.email, credentials.password);
     assert.doesNotMatch(await (await get("/internal/dashboard", limitedCookie)).text(), /Legacy blog/);
@@ -87,7 +85,7 @@ export async function verifyAccessAdmin(origin: string, url: string, cookie: str
     const { id: menuId } = await json(await post(api + "menus", child), 201);
     await json(await post(api + "menus?id=" + parentId, { ...menu, parentId: menuId }, { method: "PATCH" }), 422);
     const { id: roleId } = await json(await post(api + "roles", { ...role, menuIds: [parentId, menuId] }), 201);
-    await db.insert(roleUsers).values({ userId: "7", roleId });
+    await db.insert(roleUsers).values({ userId: 7, roleId });
 
     assert.doesNotMatch(await (await get("/internal/dashboard")).text(), /Tautan kontrak/);
     const roleUrl = api + "roles?id=" + roleId;

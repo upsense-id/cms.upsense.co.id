@@ -1,17 +1,16 @@
 import { z } from "zod";
-import { getAccess, getSession, legacyProfile } from "./access";
+import { getAccess, getSession } from "./access";
 import { adminRequest } from "./admin";
-import { auth } from "./server";
+import { retryAfter, signIn, signOut, trustedOrigin, updatePassword } from "./server";
 
 const unauthenticated = { message: "Unauthenticated." };
 const invalidCredentials = "Email atau password tidak valid.";
 const emailFormat = z.email();
 
-function reply(body: unknown, status = 200, upstream?: Response) {
+function reply(body: unknown, status = 200, cookie?: string, retry?: number) {
   const headers = new Headers({ "Cache-Control": "no-cache, private" });
-  for (const cookie of upstream?.headers.getSetCookie() ?? []) headers.append("Set-Cookie", cookie);
-  const retryAfter = upstream?.headers.get("retry-after");
-  if (retryAfter) headers.set("Retry-After", retryAfter);
+  if (cookie) headers.set("Set-Cookie", cookie);
+  if (retry) headers.set("Retry-After", String(retry));
   return Response.json(body, { status, headers });
 }
 
@@ -35,19 +34,6 @@ async function loginBody(request: Request): Promise<Record<string, unknown>> {
   return {};
 }
 
-function dispatch(request: Request, path: string, body?: object) {
-  const url = new URL(path, request.url);
-  const headers = new Headers(request.headers);
-  headers.delete("content-length");
-  headers.delete("content-type");
-  if (body) headers.set("Content-Type", "application/json");
-  return auth().handler(new Request(url, {
-    method: request.method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  }));
-}
-
 export async function login(request: Request) {
   const input = await loginBody(request);
   const email = typeof input.email === "string" ? input.email.trim() : input.email;
@@ -64,41 +50,30 @@ export async function login(request: Request) {
   }
   if (Object.keys(errors).length) return validation(errors);
 
-  const response = await dispatch(request, "/api/auth/sign-in/email", {
-    email, password, rememberMe: remember === true || remember === 1 || remember === "1",
-  });
-  if (response.ok) {
-    const { user } = await response.json();
-    return reply({ success: true, message: "Login successful.", data: { user: legacyProfile(user) } }, 200, response);
-  }
-  if (response.status === 401 && (await response.json()).code === "INVALID_EMAIL_OR_PASSWORD") {
-    return validation({ email: [invalidCredentials] });
-  }
-  if (response.status === 403) return reply({ message: "Forbidden." }, 403);
-  if (response.status === 429) return reply({ message: "Too Many Attempts." }, 429, response);
-  if (response.status === 400) return validation({ email: [invalidCredentials] });
-  return reply({ message: "Server Error" }, 500);
+  if (!trustedOrigin(request)) return reply({ message: "Forbidden." }, 403);
+  const retry = await retryAfter(request, "login:" + String(email).toLowerCase());
+  if (retry) return reply({ message: "Too Many Attempts." }, 429, undefined, retry);
+  const result = await signIn(String(email), String(password), remember === true || remember === 1 || remember === "1");
+  return result
+    ? reply({ success: true, message: "Login successful.", data: { user: result.user } }, 200, result.cookie)
+    : validation({ email: [invalidCredentials] });
 }
 
 export async function me(request: Request) {
-  const response = await dispatch(request, "/api/auth/get-session");
-  if (!response.ok) return reply({ message: "Server Error" }, 500);
-  const session = await response.json();
-  if (!session?.user) return reply(unauthenticated, 401, response);
+  const session = await getSession(request.headers);
+  if (!session) return reply(unauthenticated, 401);
   const { roles, permissions } = await getAccess(session.user.id);
   return reply({
     success: true,
     message: "Authenticated user fetched successfully.",
-    data: { ...legacyProfile(session.user), roles, permissions },
-  }, 200, response);
+    data: { ...session.user, id: Number(session.user.id), roles, permissions },
+  });
 }
 
 export async function logout(request: Request) {
   if (!await getSession(request.headers)) return reply(unauthenticated, 401);
-  const response = await dispatch(request, "/api/auth/sign-out");
-  if (response.status === 403) return reply({ message: "Forbidden." }, 403);
-  if (!response.ok) return reply({ message: "Server Error" }, 500);
-  return reply({ success: true, message: "Logout successful." }, 200, response);
+  if (!trustedOrigin(request)) return reply({ message: "Forbidden." }, 403);
+  return reply({ success: true, message: "Logout successful." }, 200, await signOut(request.headers));
 }
 
 const passwordChange = z.object({
@@ -118,18 +93,9 @@ export async function changePassword(request: Request) {
   const data = passwordChange.safeParse(await loginBody(request));
   if (!data.success) return validation(z.flattenError(data.error).fieldErrors);
 
-  const response = await dispatch(request, "/api/auth/change-password", {
-    currentPassword: data.data.current_password,
-    newPassword: data.data.password,
-    revokeOtherSessions: false,
-  });
-  if (response.ok) return reply({ message: "Password berhasil diubah." }, 200, response);
-  if (response.status === 429) return reply({ message: "Terlalu banyak percobaan. Coba lagi nanti." }, 429, response);
-  if (response.status === 401 || response.status === 403) return reply({ message: "Silakan masuk kembali." }, response.status);
-  if (response.status === 400) {
-    const error = await response.json().catch(() => null);
-    if (error?.code === "INVALID_PASSWORD") return validation({ current_password: ["Password lama tidak cocok."] });
-    return reply({ message: "Password gagal diubah. Periksa isian dan coba lagi." }, 422);
-  }
-  return reply({ message: "Password gagal diubah." }, 500);
+  const retry = await retryAfter(request, "password:" + actor.user.id);
+  if (retry) return reply({ message: "Terlalu banyak percobaan. Coba lagi nanti." }, 429, undefined, retry);
+  return await updatePassword(actor.user.id, data.data.current_password, data.data.password)
+    ? reply({ message: "Password berhasil diubah." })
+    : validation({ current_password: ["Password lama tidak cocok."] });
 }

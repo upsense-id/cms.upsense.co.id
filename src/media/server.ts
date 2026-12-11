@@ -1,6 +1,6 @@
 import { head, BlobNotFoundError } from "@vercel/blob";
 import { eq, sql } from "drizzle-orm";
-import { database } from "../db/client";
+import { database, queryRows } from "../db/client";
 import { mediaRedirects } from "../db/media-ai-schema";
 import { blogPosts, caseStudies, services } from "../db/schema";
 import { isLegacyPath, parseUploadPath, type MediaKind } from "./policy";
@@ -14,16 +14,16 @@ const targets = {
 export async function mediaRecords(kinds: MediaKind[]) {
   const queries = kinds.map((kind) => {
     const { table, field } = targets[kind];
-    return sql`select ${kind}::text as kind, id, title, ${field} as path from ${table}`;
+    return sql`select ${kind} as kind, id, title, ${field} as path from ${table}`;
   });
-  const { rows } = await database().execute<{ kind: MediaKind; id: string; title: string; path: string }>(
+  const rows = await queryRows<{ kind: MediaKind; id: string; title: string; path: string }>(database(),
     sql`${sql.join(queries, sql` union all `)} order by title, id`,
   );
   return kinds.map((kind) => ({ kind, records: rows.filter((row) => row.kind === kind) }));
 }
 
 export async function mediaRecordExists(kind: MediaKind, id: string) {
-  const { rows } = await database().execute(
+  const rows = await queryRows(database(),
     sql`select id from ${targets[kind].table} where id = ${id}`,
   );
   return rows.length > 0;
@@ -51,17 +51,17 @@ export async function attachImage(kind: MediaKind, id: string, previous: string,
   const { table, field } = targets[kind];
   const value = storedImagePath(kind, upload.path);
   return database().transaction(async (tx) => {
-    const result = await tx.execute(sql`
-      update ${table} set ${field} = ${value}, updated_at = now()
-      where id = ${id} and ${field} = ${previous} returning id
+    const [result] = await tx.execute(sql`
+      update ${table} set ${field} = ${value}, updated_at = greatest(current_timestamp(), coalesce(updated_at + interval 1 second, current_timestamp()))
+      where id = ${id} and binary ${field} = ${previous}
     `);
-    if (!result.rows.length) {
-      const current = await tx.execute<{ path: string }>(
+    if (!result.affectedRows) {
+      const current = await queryRows<{ path: string }>(tx,
         sql`select ${field} as path from ${table} where id = ${id}`,
       );
-      return current.rows[0]?.path === value ? value : null;
+      return current[0]?.path === value ? value : null;
     }
-    await tx.insert(mediaRedirects).values(upload).onConflictDoNothing();
+    await tx.insert(mediaRedirects).values(upload).onDuplicateKeyUpdate({ set: { path: sql`${mediaRedirects.path}` } });
     return value;
   });
 }

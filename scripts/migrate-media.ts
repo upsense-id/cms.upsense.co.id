@@ -1,11 +1,11 @@
 import { realpath } from "node:fs/promises";
 import nextEnv from "@next/env";
-import { connectDatabase } from "../src/db/client";
+import { connectDatabase, databaseUrl } from "../src/db/client";
 import { migrateMedia, missingMedia } from "../src/media/migrate";
 
 async function main() {
   nextEnv.loadEnvConfig(process.cwd());
-  const url = process.env.DATABASE_URL;
+  const url = databaseUrl();
   const [mode, folder] = process.argv.slice(2);
   if (!url || (mode !== "check" && !process.env.BLOB_READ_WRITE_TOKEN)) {
     throw new Error("Set DATABASE_URL and BLOB_READ_WRITE_TOKEN.");

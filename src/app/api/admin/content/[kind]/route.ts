@@ -10,8 +10,8 @@ const blogUpdate = blogValues.extend({ publication_status: status.optional() });
 function resultError(error: unknown) {
   if (error instanceof ContentError) return adminJson({ message: error.message }, error.status);
   const code = (error as { cause?: { code?: string } }).cause?.code;
-  if (code === "23505") return adminJson({ message: "ID atau slug sudah digunakan." }, 409);
-  if (code === "23503") return adminJson({ message: "Data terkait sudah berubah. Muat ulang halaman." }, 409);
+  if (code === "ER_DUP_ENTRY") return adminJson({ message: "ID atau slug sudah digunakan." }, 409);
+  if (code === "ER_NO_REFERENCED_ROW_2") return adminJson({ message: "Data terkait sudah berubah. Muat ulang halaman." }, 409);
   return adminJson({ message: "Perubahan konten gagal disimpan." }, 503);
 }
 

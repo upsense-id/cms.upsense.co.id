@@ -24,7 +24,7 @@ export async function POST(request: Request) {
     return adminJson({ id: saved.id }, 201);
   } catch (error) {
     if (error instanceof ContentError) return adminJson({ message: error.message }, error.status);
-    if ((error as { cause?: { code?: string } }).cause?.code === "23505") {
+    if ((error as { cause?: { code?: string } }).cause?.code === "ER_DUP_ENTRY") {
       return adminJson({ message: "Slug sudah digunakan." }, 409);
     }
     return adminJson({ message: "Draft gagal disimpan." }, 503);

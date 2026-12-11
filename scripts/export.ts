@@ -1,5 +1,5 @@
 import nextEnv from "@next/env";
-import { connectDatabase } from "../src/db/client";
+import { connectDatabase, databaseUrl } from "../src/db/client";
 import { exportAccess, exportAi, exportContent } from "../src/db/export";
 
 const exporters = { content: exportContent, access: exportAccess, ai: exportAi } as const;
@@ -12,8 +12,7 @@ async function main() {
     return;
   }
   nextEnv.loadEnvConfig(process.cwd());
-  const url = process.env.DATABASE_URL;
-  if (!url) throw new Error("DATABASE_URL is required");
+  const url = databaseUrl();
   const { db, pool } = connectDatabase(url);
   try {
     const snapshot = await exporters[kind as keyof typeof exporters](db);

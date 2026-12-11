@@ -1,4 +1,4 @@
-import { and, asc, count, eq, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, or } from "drizzle-orm";
 import { database } from "../db/client";
 import { services, serviceSeo } from "../db/schema";
 import { apiDate, listParameters, listResponse, sameText, searchLike } from "./http";
@@ -16,7 +16,7 @@ export async function list(request: Request) {
   return listResponse(
     params, { category }, "Services fetched successfully",
     db.select({ total: count() }).from(services).where(where),
-    (limit, offset) => db.select({
+    async (limit, offset) => (await db.select({
       id: services.id,
       category: services.category,
       title: services.title,
@@ -25,11 +25,11 @@ export async function list(request: Request) {
       color: services.color,
       sort_order: services.sort_order,
       is_active: services.is_active,
-      seo: { keywords: sql<string[]>`coalesce(${serviceSeo.keywords}, '[]'::jsonb)` },
+      seo: { keywords: serviceSeo.keywords },
       created_at: apiDate(services.created_at),
       updated_at: apiDate(services.updated_at),
     }).from(services).leftJoin(serviceSeo, eq(serviceSeo.service_id, services.id))
-      .where(where).orderBy(asc(services.sort_order), sql`lower(unaccent(${services.title})) asc`)
-      .limit(limit).offset(offset),
+      .where(where).orderBy(asc(services.sort_order), asc(services.title))
+      .limit(limit).offset(offset)).map((row) => ({ ...row, seo: row.seo ?? { keywords: [] } })),
   );
 }

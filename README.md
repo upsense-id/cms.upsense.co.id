@@ -1,27 +1,61 @@
 # Next.js CMS
 
-This app serves the Laravel content and authentication APIs, the admin dashboard, content publication, image uploads, AI settings, blog draft generation, and access administration. The original API domain stays on Laravel until cutover.
+The CMS reads and writes the existing Laravel MySQL database. It uses the Laravel content, users, roles, permissions, menus, and AI settings tables. Next.js login verifies the existing Laravel password hashes and stores its sessions separately. Sign in again after switching from the Laravel admin or from a deployment using Better Auth.
 
-## Restart the local CMS on Windows
+## Run locally
 
-Run these commands in separate PowerShell windows from `next-cms`. The existing `.env.local` points to this database and keeps the key that decrypts the imported AI configuration.
+Copy `.env.example` to `.env.local` for a new checkout. Set `DATABASE_URL` to a `mysql://` connection URL, or fill `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, and `DB_PASSWORD`. A nonempty `DATABASE_URL` takes precedence. Set `DB_SSL=true` for a remote server with TLS and set `DB_SSL_CA` if the server uses a private CA.
 
-```powershell
-$cmsDb = Join-Path $env:LOCALAPPDATA 'Upsense\cms-nextjs-local\postgres'
-node node_modules/@electric-sql/pglite-socket/dist/scripts/server.js --db $cmsDb --host 127.0.0.1 --port 55432 --extensions unaccent --max-connections 12
-```
+Point the connection at your Laravel MySQL database or a staging copy. Run the setup once with a MySQL account that can create tables and reference `users.id`:
 
 ```powershell
-node node_modules/next/dist/bin/next dev --hostname 127.0.0.1 --port 3002
+npm ci
+npm run db:migrate
+npm run dev -- --hostname localhost --port 3002
 ```
 
-Open `http://127.0.0.1:3002/login` and sign in with an imported Laravel account. Direct uploads require a Blob token in `.env.local`.
+Open `http://localhost:3002/login` and sign in with a Laravel account. Keep `CMS_URL` matched to the URL you use in the browser.
 
-## Publish and export from Next.js
+The setup script creates the three `next_cms_*` tables for sessions, rate limits, and Blob redirects. It can be rerun. Existing Laravel records stay in place. The old PostgreSQL migrations in `drizzle/` are historical.
 
-Open **Artikel blog**, **Studi kasus**, or **Layanan** from the dashboard. Save new content before publishing. Blog and case study publication sets the publication timestamp if it is empty. Pulling an item back to draft or archiving it hides it from the public API. Activate a service to include it in the service API.
+## Deploy on Vercel
 
-Run exports from `next-cms` after setting `DATABASE_URL` to the source database:
+Use the Next.js preset and Node.js 22. Set the project root to the directory containing this `package.json`. Run `npm run db:migrate` against the target Laravel database before the first deploy. The deployed app can use a separate MySQL user with only the read and write permissions it needs.
+
+In **Project → Settings → Environment Variables**, configure these values for the deployment environment:
+
+| Variable | Production value |
+| --- | --- |
+| `DB_HOST` | `mysql.upsense.co.id` |
+| `DB_PORT` | `3306` |
+| `DB_DATABASE` | `cms_upsense` |
+| `DB_USERNAME`, `DB_PASSWORD` | Credentials for the dedicated CMS MySQL user |
+| `DB_SSL` | `true` for a remote database with TLS |
+| `CMS_URL` | `https://cms.upsense.co.id` when that domain points to the Vercel project |
+| `LARAVEL_APP_KEY` | Existing Laravel `APP_KEY` when using the shared encrypted AI configuration |
+| `BLOB_READ_WRITE_TOKEN` | Vercel Blob token for uploads and imported media |
+| `AI_PROVIDER_ORIGINS` | Comma-separated HTTPS origins for permitted AI providers |
+
+If you set the `DB_*` variables, remove the old PostgreSQL `DATABASE_URL` from Vercel. The app accepts a MySQL `DATABASE_URL` as an alternative. It also accepts `BETTER_AUTH_URL` as a fallback for older environments. With `CMS_URL` and `BETTER_AUTH_URL` absent, a Vercel deployment can derive its origin from `VERCEL_URL`.
+
+Use a staging copy of MySQL and a separate Blob store for Preview. Ensure MySQL is reachable from the Vercel environment. Then redeploy and verify `/login`, `/internal/dashboard`, and a public API endpoint such as `/api/services`.
+
+## Media and AI
+
+To keep existing Laravel storage paths working after the domain is switched, copy the files from the Laravel storage directory into Vercel Blob and verify the mappings. For absolute Laravel storage URLs, set `LEGACY_MEDIA_ORIGIN` to the original Laravel origin for the migration command.
+
+```powershell
+npm run blob:migrate -- copy <laravel-storage-directory>
+npm run blob:migrate -- check
+```
+
+The media utility stores redirects in `next_cms_media_redirects` and skips files with the same checksum. The `/storage/...` route resolves those paths to Blob. If you need both deployments to serve the same media during cutover, run the copy before moving the domain.
+
+Enter AI provider credentials at `/internal/system-config` with `user.manage`. The CMS uses Laravel's AES-256-CBC encryption with the original application key to read and write `ai_configs.api_key`. The provider URL must match an allowed HTTPS origin.
+
+## Snapshots and verification
+
+Run these commands against the intended database:
 
 ```powershell
 npm run --silent db:export -- content > cms-content-export.json
@@ -29,83 +63,6 @@ npm run --silent db:export -- access > cms-access-export.json
 npm run --silent db:export -- ai > cms-ai-export.json
 ```
 
-The export kinds work with `db:import`, `db:import-access`, and `db:import-ai` respectively. Content exports include the Blob URL mappings. The files referenced by those mappings must remain reachable. Access and AI exports contain password hashes or decrypted provider keys, so store them securely. The PHP export scripts below read from the old database for the final Laravel snapshot.
+Access and AI exports contain password hashes or provider credentials. Store them securely. The matching `db:import`, `db:import-access`, and `db:import-ai` commands restore snapshots on an isolated database. The content and access `replace` modes delete and restore existing rows and are unnecessary when connecting to the original Laravel database.
 
-## Preview on Vercel
-
-Set the project root to `next-cms` and use the Next.js preset and Node.js 22. Set `DATABASE_URL` to a separate Neon PostgreSQL database for Preview. Run the database migration separately with a role that can create the `unaccent` extension before starting the app. Set a random `BETTER_AUTH_SECRET` of at least 32 characters per environment and set `BETTER_AUTH_URL` to the CMS origin. Preview can use Vercel's `VERCEL_URL` as its fallback origin.
-
-## Import a content snapshot
-
-From the Laravel repo root in PowerShell:
-
-```powershell
-$cmsSnapshot = php -d xdebug.mode=off scripts/export-cms-content.php
-if ($LASTEXITCODE -ne 0) { throw "CMS export failed" }
-$cmsSnapshot | Set-Content -Encoding utf8NoBOM next-cms/cms-export.json
-Set-Location next-cms
-npm ci
-npm run db:migrate
-npm run db:import -- replace cms-export.json
-```
-
-Set `DATABASE_URL` to the intended target before running the database commands. The import replaces all content and categories in that target in one transaction. Use a separate Preview database for rehearsals. Take the final snapshot with Laravel admin writes paused. The export includes image references and the blog AI workspace. Accounts, sessions, AI credentials, and the image files are migrated separately.
-
-## Import existing Laravel accounts and access
-
-Set the target `DATABASE_URL`, apply `npm run db:migrate` from `next-cms`, then run this from the Laravel repo root in PowerShell:
-
-```powershell
-$cmsAccess = php -d xdebug.mode=off scripts/export-cms-access.php
-if ($LASTEXITCODE -ne 0) { throw "CMS access export failed" }
-Set-Location next-cms
-$cmsAccess | npm run db:import-access -- replace
-Remove-Variable cmsAccess
-```
-
-The import replaces Next.js accounts, grants, menus, and sessions in one transaction. It uses existing Laravel bcrypt hashes and preserves numeric user IDs in API responses. Run it against an isolated target before cutover. Use a current snapshot to restore menus, since older snapshots without menu records restore an empty menu catalog. Treat the export as sensitive because it contains password hashes. Existing Laravel browser sessions require signing in again on Next.js.
-
-If accounts and permissions are already migrated, pipe the snapshot to `npm run db:import-access -- menus` to add the initial menu catalog while preserving accounts and sessions. This mode requires an empty menu catalog and matching IDs and slugs for the roles and permissions referenced by the menus.
-
-Manage roles and permissions at `/internal/roles` and `/internal/permissions` with `user.manage`. Manage the dashboard menu at `/internal/menus` with `menu.manage`. Menu visibility follows active status, assigned roles, and required permissions. Any signed-in user can change their own password at `/internal/password` by confirming their current password. Existing sessions stay signed in after a password change.
-
-`/login` and `/internal/dashboard` use the same Better Auth session as `/api/auth/login`, `/api/auth/me`, and `/api/auth/logout`. The dashboard checks `dashboard.view` on the server. Clients should keep and resend cookies from the auth responses. Auth is configured for the CMS origin.
-
-## Verify the API
-
-Run `php artisan test --filter=ApiContractTest` from the Laravel repo root. From `next-cms`, run `npm run build` and `npm test`. The Next.js test starts a local production HTTP server against temporary PGlite PostgreSQL and compares its status and JSON against the same Laravel response fixture.
-
-MySQL and PostgreSQL use different collations. PostgreSQL uses case-insensitive, accent-insensitive matching for content filters. Check ordering for your production data before switching the API domain.
-
-## Migrate images
-
-Connect a public Vercel Blob store to the matching environment and set `BLOB_READ_WRITE_TOKEN`. Use a separate store for Preview. Set `LEGACY_MEDIA_ORIGIN` to the old Laravel origin when the content contains absolute `/storage/...` URLs.
-
-From `next-cms`, after importing the content snapshot:
-
-```powershell
-npm run blob:migrate
-npm run blob:migrate -- check
-```
-
-The first command copies images from `../storage/app/public`. Use `npm run blob:migrate -- copy <directory>` for a storage backup at a different path. Both commands exit with an error and list any referenced storage paths that have no mapping. Restore missing source files under their original relative paths and rerun the copy. The copy skips previously imported files with the same checksum.
-
-At cutover, route the old CMS host's `/storage/...` URLs to this app. Next.js redirects those paths to Blob and preserves the legacy image field formats in API responses. Public images may be cached after upload. The admin image page lets editors update blog covers, case study images, and service icons. It uploads the bytes directly from the browser to Blob and then attaches the object to the content record.
-
-## Configure AI
-
-Set `CMS_AI_KEY` to a random 32-byte value encoded in Base64. Use a separate key per environment and retain it across deployments. Set `AI_PROVIDER_ORIGINS` to a comma-separated list of the HTTPS origins permitted to receive AI requests. It defaults to `https://api.openai.com`. Keep the provider's API path, such as `/v1`, in the model settings.
-
-Add credentials in `/internal/system-config` with `user.manage`, or import the existing configuration after applying the migration. From the Laravel repo root in PowerShell:
-
-```powershell
-$cmsAiSnapshot = php -d xdebug.mode=off scripts/export-cms-ai.php
-if ($LASTEXITCODE -ne 0) { throw "CMS AI export failed" }
-Set-Location next-cms
-$cmsAiSnapshot | npm run db:import-ai
-Remove-Variable cmsAiSnapshot
-```
-
-The export contains decrypted API keys. Pipe it into the importer and keep it out of files and logs. The importer encrypts the keys with `CMS_AI_KEY`. The settings page returns model names and provider URLs only.
-
-Editors with `blog.manage` can generate and review blog drafts at `/internal/blog-posts/create`. Saving creates an unpublished draft. The local integration tests use simulated Blob and AI provider endpoints. Verify a browser upload and a provider response in the target Preview environment before moving production traffic.
+Run `npm run typecheck` and `npm run build`. To run the MySQL integration suite after building, set `CMS_TEST_DATABASE_URL` to a dedicated test server with permission to create and drop temporary databases, then run `npm test`. The suite creates its own databases with the Laravel table definitions and synthetic records.

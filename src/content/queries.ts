@@ -9,7 +9,7 @@ import type { ContentKind, EditorValues } from "./kinds";
 
 const activeStatus = (column: typeof services.is_active | typeof categories.is_active) =>
   sql<string>`case when ${column} then 'published' else 'draft' end`;
-const categoryId = sql<string>`${categories.id}::text`;
+const categoryId = sql<string>`cast(${categories.id} as char)`;
 
 export const records = {
   blog: { table: blogPosts, id: blogPosts.id, title: blogPosts.title, status: blogPosts.status, updated: blogPosts.updated_at },
@@ -23,7 +23,7 @@ export async function listContent(kind: ContentKind, page: number) {
   const data = await database().select({
     id: record.id, title: record.title, status: record.status, updated_at: apiDate(record.updated),
   }).from(record.table)
-    .orderBy(sql`${record.updated} desc nulls last`, asc(record.title), asc(record.id))
+    .orderBy(sql`${record.updated} desc`, asc(record.title), asc(record.id))
     .limit(21).offset((page - 1) * 20);
   return { rows: data.slice(0, 20), hasNext: data.length > 20 };
 }
@@ -50,9 +50,11 @@ export async function readContent(kind: ContentKind, id: string) {
       status: blogPosts.status, current_image: blogPosts.cover_image, published_at: apiDate(blogPosts.published_at),
       updated_at: apiDate(blogPosts.updated_at), meta_title: blogPostSeo.meta_title,
       meta_description: blogPostSeo.meta_description, keywords: blogPostSeo.keywords,
-      tags: sql<string[]>`array(select tag from ${blogPostTags} where blog_post_id = ${blogPosts.id} order by sort_order)`,
     }).from(blogPosts).leftJoin(blogPostSeo, eq(blogPostSeo.blog_post_id, blogPosts.id)).where(eq(blogPosts.id, id));
-    return row ? { values: formValues(row), updated_at: row.updated_at } : null;
+    if (!row) return null;
+    const tags = await db.select({ tag: blogPostTags.tag }).from(blogPostTags)
+      .where(eq(blogPostTags.blog_post_id, id)).orderBy(asc(blogPostTags.sort_order));
+    return { values: formValues({ ...row, tags: tags.map(({ tag }) => tag) }), updated_at: row.updated_at };
   }
   if (kind === "caseStudy") {
     const [row] = await db.select({
@@ -61,10 +63,15 @@ export async function readContent(kind: ContentKind, id: string) {
       category: caseStudies.category, status: caseStudies.status, current_image: caseStudies.hero_image,
       published_at: apiDate(caseStudies.published_at), updated_at: apiDate(caseStudies.updated_at),
       meta_title: caseStudySeo.meta_title, meta_description: caseStudySeo.meta_description, keywords: caseStudySeo.keywords,
-      outcomes: sql<string[]>`array(select content from ${caseStudyOutcomes} where case_study_id = ${caseStudies.id} order by sort_order)`,
-      tech_stacks: sql<string[]>`array(select content from ${caseStudyTechStacks} where case_study_id = ${caseStudies.id} order by sort_order)`,
     }).from(caseStudies).leftJoin(caseStudySeo, eq(caseStudySeo.case_study_id, caseStudies.id)).where(eq(caseStudies.id, id));
-    return row ? { values: formValues(row), updated_at: row.updated_at } : null;
+    if (!row) return null;
+    const [outcomes, techStack] = await Promise.all([caseStudyOutcomes, caseStudyTechStacks].map((table) =>
+      db.select({ content: table.content }).from(table).where(eq(table.case_study_id, id)).orderBy(asc(table.sort_order)),
+    ));
+    return {
+      values: formValues({ ...row, outcomes: outcomes.map(({ content }) => content), tech_stacks: techStack.map(({ content }) => content) }),
+      updated_at: row.updated_at,
+    };
   }
   if (kind === "service") {
     const [row] = await db.select({

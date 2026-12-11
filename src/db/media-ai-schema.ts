@@ -1,15 +1,16 @@
-import { bigserial, pgTable, text, timestamp, varchar } from "drizzle-orm/pg-core";
+import { bigint, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
 
-export const mediaRedirects = pgTable("media_redirects", {
-  path: text().primaryKey(),
-  blobUrl: text().notNull(),
+export const mediaRedirects = mysqlTable("next_cms_media_redirects", {
+  path: varchar({ length: 1024 }).notNull(),
+  blobUrl: text("blob_url").notNull(),
   checksum: varchar({ length: 64 }),
 });
 
-export const aiConfigs = pgTable("ai_configs", {
-  id: bigserial({ mode: "number" }).primaryKey(),
-  name: varchar({ length: 255 }).notNull().unique(),
-  baseUrl: varchar({ length: 255 }).notNull(),
-  encryptedKey: text().notNull(),
-  updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+export const aiConfigs = mysqlTable("ai_configs", {
+  id: bigint({ mode: "number", unsigned: true }).autoincrement().primaryKey(),
+  name: varchar("model_name", { length: 255 }).notNull(),
+  baseUrl: varchar("base_url", { length: 255 }).notNull(),
+  encryptedKey: text("api_key").notNull(),
+  createdAt: timestamp("created_at", { mode: "date" }),
+  updatedAt: timestamp("updated_at", { mode: "date" }),
 });

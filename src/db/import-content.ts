@@ -1,6 +1,6 @@
 import { getTableColumns, sql } from "drizzle-orm";
-import type { NodePgDatabase } from "drizzle-orm/node-postgres";
-import type { PgTable } from "drizzle-orm/pg-core";
+import type { CmsDatabase } from "./client";
+import type { MySqlTable } from "drizzle-orm/mysql-core";
 import { z } from "zod";
 import { isLegacyPath } from "../media/policy";
 import { mediaRedirects } from "./media-ai-schema";
@@ -32,37 +32,32 @@ const redirectsSchema = z.array(z.object({
   checksum: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
 }));
 
-export async function replaceContent(db: NodePgDatabase, snapshot: unknown) {
+export async function replaceContent(db: CmsDatabase, snapshot: unknown) {
   if (typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot)) {
     throw new Error("Expected a CMS content snapshot");
   }
 
-  const tables: [string, PgTable][] = Object.entries(contentTables);
+  const tables: [string, MySqlTable][] = Object.entries(contentTables);
   const input = snapshot as Record<string, unknown>;
   const rowsByTable = tables.map(([name, table]) => [table, readRows(name, table, input[name])] as const);
   const redirects = Object.hasOwn(input, "media_redirects") ? redirectsSchema.parse(input.media_redirects) : [];
 
   await db.transaction(async (tx) => {
-    await tx.execute(sql`truncate table ${sql.join(tables.map(([, table]) => sql`${table}`), sql`, `)} restart identity`);
+    for (const [, table] of [...tables].reverse()) await tx.delete(table);
     for (const [table, rows] of rowsByTable) {
       for (let offset = 0; offset < rows.length; offset += 500) {
         await tx.insert(table).values(rows.slice(offset, offset + 500));
       }
     }
     for (let offset = 0; offset < redirects.length; offset += 500) {
-      await tx.insert(mediaRedirects).values(redirects.slice(offset, offset + 500)).onConflictDoUpdate({
-        target: mediaRedirects.path,
-        set: { blobUrl: sql`excluded."blobUrl"`, checksum: sql`excluded.checksum` },
+      await tx.insert(mediaRedirects).values(redirects.slice(offset, offset + 500)).onDuplicateKeyUpdate({
+        set: { blobUrl: sql`values(blob_url)`, checksum: sql`values(checksum)` },
       });
     }
-    await tx.execute(sql`
-      select setval(pg_get_serial_sequence('categories', 'id'),
-        coalesce(max(id), 1), max(id) is not null) from ${categories}
-    `);
   });
 }
 
-function readRows(name: string, table: PgTable, input: unknown) {
+function readRows(name: string, table: MySqlTable, input: unknown) {
   if (!Array.isArray(input)) throw new Error(`Snapshot is missing ${name}`);
   const columns = getTableColumns(table);
   return input.map((value: unknown): Record<string, unknown> => {
@@ -89,10 +84,8 @@ function readRows(name: string, table: PgTable, input: unknown) {
       if (key === "keywords" && (!Array.isArray(value) || value.some((item) => typeof item !== "string"))) {
         throw new Error(`Invalid keywords in ${name}`);
       }
-      // Laravel stores these UTC timestamps without an offset.
-      if (columns[key].columnType === "PgTimestampString" && typeof value === "string" &&
-          /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?$/.test(value)) {
-        return [key, `${value.replace(" ", "T")}Z`];
+      if (columns[key].columnType === "MySqlTimestampString" && typeof value === "string") {
+        return [key, value.replace("T", " ").replace(/Z$/, "")];
       }
       return [key, value];
     }));

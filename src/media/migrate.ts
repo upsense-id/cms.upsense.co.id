@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
-import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import { queryRows, type CmsDatabase } from "../db/client";
 import { mediaRedirects } from "../db/media-ai-schema";
 import { images, isLegacyPath } from "./policy";
 
@@ -20,15 +20,15 @@ function storagePath(value: string, origin?: string) {
   }
 }
 
-export async function missingMedia(db: NodePgDatabase, origin?: string) {
-  const result = await db.execute<{ value: string; type: string }>(sql`
+export async function missingMedia(db: CmsDatabase, origin?: string) {
+  const rows = await queryRows<{ value: string; type: string }>(db, sql`
     select cover_image as value, 'blog' as type from blog_posts
     union all select hero_image, 'image' from case_studies
     union all select icon, 'image' from services
     union all select content, 'html' from blog_posts
   `);
   const expected = new Set<string>();
-  for (const { value, type } of result.rows) {
+  for (const { value, type } of rows) {
     if (type === "blog" && !/^(?:https?:\/\/|\/?storage\/)/i.test(value)) continue;
     const paths = type === "html"
       ? [...value.matchAll(/\b(?:src|href)\s*=\s*["']((?:https?:\/\/[^/"']+)?\/storage\/[^"']+)["']/gi)]
@@ -43,7 +43,7 @@ export async function missingMedia(db: NodePgDatabase, origin?: string) {
   return [...expected].filter((path) => !uploaded.has(path)).sort();
 }
 
-export async function migrateMedia(db: NodePgDatabase, root: string, upload: typeof put = put) {
+export async function migrateMedia(db: CmsDatabase, root: string, upload: typeof put = put) {
   let uploaded = 0;
   let skipped = 0;
 
@@ -71,7 +71,7 @@ export async function migrateMedia(db: NodePgDatabase, root: string, upload: typ
           addRandomSuffix: false, allowOverwrite: true,
         });
         await db.insert(mediaRedirects).values({ path: relative, blobUrl: url, checksum })
-          .onConflictDoUpdate({ target: mediaRedirects.path, set: { blobUrl: url, checksum } });
+          .onDuplicateKeyUpdate({ set: { blobUrl: url, checksum } });
         uploaded++;
       }
     }

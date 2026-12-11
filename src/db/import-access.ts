@@ -1,7 +1,7 @@
-import { sql } from "drizzle-orm";
-import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import { asc, eq } from "drizzle-orm";
+import type { CmsDatabase } from "./client";
 import { z } from "zod";
-import { accounts, menus, menuRoles, permissions, permissionRoles, roles, roleUsers, sessions, users, verification } from "./access-schema";
+import { menus, menuRoles, permissions, permissionRoles, roles, roleUsers, sessions, users } from "./access-schema";
 
 const id = z.number().int().positive();
 const optionalText = z.string().nullish();
@@ -30,25 +30,24 @@ const snapshotSchema = z.object({
 
 type Snapshot = z.infer<typeof snapshotSchema>;
 
-async function insertMenus(db: NodePgDatabase, snapshot: Snapshot) {
+async function insertMenus(db: CmsDatabase, snapshot: Snapshot) {
   if (snapshot.menus.length) {
-    await db.insert(menus).values(snapshot.menus.map(({ parent_id, permission_id, sort_order, is_active, ...row }) => ({
-      ...row, parentId: parent_id, permissionId: permission_id, sortOrder: sort_order, isActive: Boolean(is_active),
+    await db.insert(menus).values(snapshot.menus.map(({ parent_id: _parent, permission_id, sort_order, is_active, ...row }) => ({
+      ...row, parentId: null, permissionId: permission_id, sortOrder: sort_order, isActive: Boolean(is_active),
     })));
-    await db.execute(sql`
-      select setval(pg_get_serial_sequence('menus', 'id'), max(id)) from ${menus}
-    `);
+    for (const { id, parent_id } of snapshot.menus) {
+      if (parent_id != null) await db.update(menus).set({ parentId: parent_id }).where(eq(menus.id, id));
+    }
   }
   if (snapshot.menu_role.length) {
     await db.insert(menuRoles).values(snapshot.menu_role.map(({ menu_id, role_id }) => ({ menuId: menu_id, roleId: role_id })));
   }
 }
 
-export async function importMenus(db: NodePgDatabase, source: unknown) {
+export async function importMenus(db: CmsDatabase, source: unknown) {
   const snapshot = snapshotSchema.parse(source);
   return db.transaction(async (tx) => {
-    await tx.execute(sql`lock table ${menus} in share row exclusive mode`);
-    if ((await tx.select({ id: menus.id }).from(menus).limit(1)).length) {
+    if ((await tx.select({ id: menus.id }).from(menus).orderBy(asc(menus.id)).for("update")).length) {
       throw new Error("The target already has menus.");
     }
     const roleSlugs = new Map((await tx.select().from(roles)).map((row) => [row.id, row.slug]));
@@ -67,7 +66,7 @@ export async function importMenus(db: NodePgDatabase, source: unknown) {
   });
 }
 
-export async function replaceAccess(db: NodePgDatabase, source: unknown) {
+export async function replaceAccess(db: CmsDatabase, source: unknown) {
   const parsed = snapshotSchema.safeParse(source);
   if (!parsed.success) {
     throw new Error("Invalid Laravel access snapshot. Expected user records with bcrypt hashes and valid role assignments.");
@@ -75,27 +74,13 @@ export async function replaceAccess(db: NodePgDatabase, source: unknown) {
   const snapshot = parsed.data;
 
   await db.transaction(async (tx) => {
-    await tx.execute(sql`
-      truncate table ${sessions}, ${verification}, ${accounts}, ${roleUsers},
-        ${permissionRoles}, ${menuRoles}, ${menus}, ${roles}, ${permissions}, ${users} restart identity
-    `);
+    for (const table of [sessions, roleUsers, permissionRoles, menuRoles, menus, roles, permissions, users]) {
+      await tx.delete(table);
+    }
     if (snapshot.users.length) {
       await tx.insert(users).values(snapshot.users.map((row) => ({
-        id: String(row.id),
-        name: row.name,
-        email: row.email.toLowerCase(),
-        legacyEmail: row.email,
-        emailVerified: row.email_verified ?? Boolean(row.email_verified_at),
-        legacyEmailVerifiedAt: row.email_verified_at
-          ? new Date(row.email_verified_at.includes("T") ? row.email_verified_at : row.email_verified_at.replace(" ", "T") + "Z")
-          : null,
-      })));
-      await tx.insert(accounts).values(snapshot.users.map((row) => ({
-        id: String(row.id),
-        userId: String(row.id),
-        accountId: String(row.id),
-        providerId: "credential",
-        password: row.password,
+        id: row.id, name: row.name, email: row.email, password: row.password,
+        emailVerifiedAt: row.email_verified_at?.replace("T", " ").replace(/Z$/, "") ?? null,
       })));
     }
     if (snapshot.roles.length) {
@@ -103,7 +88,7 @@ export async function replaceAccess(db: NodePgDatabase, source: unknown) {
     }
     if (snapshot.permissions.length) await tx.insert(permissions).values(snapshot.permissions);
     if (snapshot.role_user.length) {
-      await tx.insert(roleUsers).values(snapshot.role_user.map((row) => ({ userId: String(row.user_id), roleId: row.role_id })));
+      await tx.insert(roleUsers).values(snapshot.role_user.map((row) => ({ userId: row.user_id, roleId: row.role_id })));
     }
     if (snapshot.permission_role.length) {
       await tx.insert(permissionRoles).values(snapshot.permission_role.map((row) => ({
@@ -111,12 +96,6 @@ export async function replaceAccess(db: NodePgDatabase, source: unknown) {
       })));
     }
     await insertMenus(tx, snapshot);
-    await tx.execute(sql`
-      select setval(pg_get_serial_sequence('roles', 'id'), coalesce(max(id), 1), max(id) is not null) from ${roles}
-    `);
-    await tx.execute(sql`
-      select setval(pg_get_serial_sequence('permissions', 'id'), coalesce(max(id), 1), max(id) is not null) from ${permissions}
-    `);
   });
 
   return { users: snapshot.users.length, roles: snapshot.roles.length, permissions: snapshot.permissions.length, menus: snapshot.menus.length };

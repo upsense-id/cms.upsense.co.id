@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import type { AnyMySqlColumn } from "drizzle-orm/mysql-core";
 
 export function json(body: unknown, status = 200) {
   return Response.json(body, { status, headers: {
@@ -26,16 +26,16 @@ export function notFound(model: string) {
   return json({ message: `No query results for model [App\\Models\\${model}].` }, 404);
 }
 
-export function searchLike(column: AnyPgColumn, search: string) {
-  return sql`unaccent(${column}) ILIKE unaccent(${`%${search}%`})`;
+export function searchLike(column: AnyMySqlColumn, search: string) {
+  return sql`${column} like ${`%${search}%`}`;
 }
 
-export function sameText(column: AnyPgColumn, value: string) {
-  return sql`lower(unaccent(${column})) = lower(unaccent(${value}))`;
+export function sameText(column: AnyMySqlColumn, value: string) {
+  return sql`${column} = ${value}`;
 }
 
-export function apiDate(column: AnyPgColumn) {
-  return sql<string | null>`to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+export function apiDate(column: AnyMySqlColumn) {
+  return sql<string | null>`date_format(${column}, '%Y-%m-%dT%H:%i:%s.%fZ')`;
 }
 
 export function listParameters(request: Request) {

@@ -1,4 +1,4 @@
-import { and, count, eq, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, or } from "drizzle-orm";
 import { database } from "../db/client";
 import { caseStudies, caseStudyOutcomes, caseStudySeo, caseStudyTechStacks } from "../db/schema";
 import { apiDate, json, listParameters, listResponse, notFound, sameText, searchLike } from "./http";
@@ -29,28 +29,21 @@ export async function list(request: Request) {
     params, { category }, "Case studies fetched successfully",
     db.select({ total: count() }).from(caseStudies).where(where),
     (limit, offset) => db.select(listFields).from(caseStudies).where(where)
-      .orderBy(sql`${caseStudies.published_at} desc nulls last`, sql`${caseStudies.created_at} desc nulls last`)
+      .orderBy(desc(caseStudies.published_at), desc(caseStudies.created_at))
       .limit(limit).offset(offset),
   );
 }
 
 export async function detail(slug: string) {
-  const [study] = await database().select({
+  const db = database();
+  const [study] = await db.select({
     ...listFields,
     problem: caseStudies.problem,
     solution: caseStudies.solution,
-    outcomes: sql<string[]>`coalesce((
-      select jsonb_agg(${caseStudyOutcomes.content} order by ${caseStudyOutcomes.sort_order})
-      from ${caseStudyOutcomes} where ${caseStudyOutcomes.case_study_id} = ${caseStudies.id}
-    ), '[]'::jsonb)`,
-    tech_stack: sql<string[]>`coalesce((
-      select jsonb_agg(${caseStudyTechStacks.content} order by ${caseStudyTechStacks.sort_order})
-      from ${caseStudyTechStacks} where ${caseStudyTechStacks.case_study_id} = ${caseStudies.id}
-    ), '[]'::jsonb)`,
     seo: {
+      keywords: caseStudySeo.keywords,
       meta_title: caseStudySeo.meta_title,
       meta_description: caseStudySeo.meta_description,
-      keywords: caseStudySeo.keywords,
     },
     created_at: apiDate(caseStudies.created_at),
     updated_at: apiDate(caseStudies.updated_at),
@@ -58,9 +51,15 @@ export async function detail(slug: string) {
     .where(and(eq(caseStudies.status, "published"), sameText(caseStudies.slug, slug))).limit(1);
 
   if (!study) return notFound("CaseStudy");
+  const [outcomes, techStack] = await Promise.all([caseStudyOutcomes, caseStudyTechStacks].map((table) =>
+    db.select({ content: table.content }).from(table).where(eq(table.case_study_id, study.id)).orderBy(asc(table.sort_order)),
+  ));
   return json({
     success: true,
     message: "Case study fetched successfully",
-    data: { ...study, seo: study.seo ?? { meta_title: null, meta_description: null, keywords: [] } },
+    data: {
+      ...study, outcomes: outcomes.map(({ content }) => content), tech_stack: techStack.map(({ content }) => content),
+      seo: study.seo ?? { meta_title: null, meta_description: null, keywords: [] },
+    },
   });
 }

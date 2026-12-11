@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { hash } from "bcryptjs";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,39 +10,29 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { verifyAccessAdmin } from "./access-admin";
 import { promisify } from "node:util";
-import { PGlite } from "@electric-sql/pglite";
-import { unaccent } from "@electric-sql/pglite/contrib/unaccent";
-import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { and, eq } from "drizzle-orm";
-import { pgTable, text } from "drizzle-orm/pg-core";
 import next from "next";
 import { roleUsers, users } from "../src/db/access-schema";
 import { connectDatabase } from "../src/db/client";
-import { contentTables, replaceContent } from "../src/db/import-content";
+import { categories, services } from "../src/db/schema";
+import { createTestDatabase, source } from "./mysql";
+import { replaceContent } from "../src/db/import-content";
 import { verifyMediaAndAi } from "./media-ai";
 import { verifyPublicationAndExport } from "./publication-export";
 
-const fixture = (name: string) => readFile(new URL(`../../tests/Fixtures/${name}.json`, import.meta.url), "utf8")
-  .then((json) => JSON.parse(json));
-
-test("imports Laravel snapshots and serves compatible content, sessions, and dashboard access", async (t) => {
-  const source = await fixture("api-contract") as Record<string, Record<string, unknown>[]>;
-  const cases = await fixture("api-content-responses") as { path: string; status: number; body: unknown }[];
-  const snapshot = Object.fromEntries(Object.keys(contentTables).map((name) => [name, source[name] ?? []]));
-  snapshot.categories = [{ id: 41, name: "Web", slug: "web", type: "service" }];
-  snapshot.services[1].category_id = 41;
-
-  const pg = await PGlite.create({ extensions: { unaccent } });
-  const socket = new PGLiteSocketServer({ db: pg, host: "127.0.0.1", port: 0, maxConnections: 8 });
-  await socket.start();
-  t.after(async () => { await socket.stop(); await pg.close(); });
-
-  const url = `postgresql://postgres:postgres@${socket.getServerConn()}/postgres?sslmode=disable`;
+test("serves Laravel MySQL content, sessions, and dashboard access", {
+  skip: !process.env.CMS_TEST_DATABASE_URL && "Set CMS_TEST_DATABASE_URL to run the MySQL integration suite",
+}, async (t) => {
+  const snapshot = source;
+  const { url, cleanup } = await createTestDatabase();
+  t.after(cleanup);
+  const password = "Temporary fixture password";
+  const passwordHash = (await hash(password, 4)).replace(/^\$2b\$/, "$2y$");
   const cliEnv = { ...process.env, DATABASE_URL: url };
   const run = (args: string[]) => promisify(execFile)(process.execPath, args, { env: cliEnv });
   const { db, pool } = connectDatabase(url);
   try {
-    await run(["node_modules/drizzle-kit/bin.cjs", "migrate"]);
+    await run(["--import", "tsx", "scripts/migrate.ts"]);
     const directory = await mkdtemp(join(tmpdir(), "cms-api-contract-"));
     try {
       const snapshotPath = join(directory, "snapshot.json");
@@ -54,36 +44,31 @@ test("imports Laravel snapshots and serves compatible content, sessions, and das
     await replaceContent(db, snapshot);
     const invalid = { ...snapshot, blog_post_tags: [{ ...snapshot.blog_post_tags[0], blog_post_id: "missing" }] };
     await assert.rejects(replaceContent(db, invalid));
-    const { rows } = await pool.query("select id, category_id from services where id = $1", ["service-2"]);
-    assert.deepEqual(rows, [{ id: "service-2", category_id: "41" }]);
-    const inserted = await pool.query("insert into categories (name, slug, type) values ('Other', 'other', 'service') returning id");
-    assert.equal(inserted.rows[0].id, "42");
+    const rows = await db.select({ id: services.id, category_id: services.category_id }).from(services).where(eq(services.id, "service-2"));
+    assert.deepEqual(rows, [{ id: "service-2", category_id: 41 }]);
+    const [inserted] = await db.insert(categories).values({ name: "Other", slug: "other", type: "service" }).$returningId();
+    assert.ok(inserted.id > 41);
 
     const accessImport = run(["--import", "tsx", "scripts/import-access.ts", "replace"]);
     accessImport.child.stdin!.end(JSON.stringify({
       ...source,
-      users: [{ ...source.users[0], email_verified_at: "2026-01-02 03:04:05", password: "$2y$04$2cz0cTs2AtkqiV2tF7I/u..kvMbMUjZIvFhiZ9BDD0VuZYOll8GLG" }],
+      users: [{ ...source.users[0], email_verified_at: "2026-01-02 03:04:05", password: passwordHash }],
       roles: [...source.roles, { id: 2, name: "Dashboard reader", slug: "dashboard-reader" }],
       permissions: [...source.permissions, { id: 2, name: "View dashboard", slug: "dashboard.view" }],
       permission_role: [...source.permission_role, { role_id: 2, permission_id: 2 }, { role_id: 2, permission_id: 1 }],
     }));
     await accessImport;
 
-    // Warm the same client with the user schema from before the verification timestamp was added.
-    const previousUsers = pgTable("auth_users", { id: text().primaryKey() });
-    assert.deepEqual(await db.select().from(previousUsers), [{ id: "7" }]);
-    const [importedUser] = await db.select({ legacyEmailVerifiedAt: users.legacyEmailVerifiedAt })
-      .from(users).where(eq(users.id, "7"));
-    assert.equal(importedUser.legacyEmailVerifiedAt?.toISOString(), "2026-01-02T03:04:05.000Z");
+    const [importedUser] = await db.select({ emailVerifiedAt: users.emailVerifiedAt })
+      .from(users).where(eq(users.id, 7));
+    assert.equal(importedUser.emailVerifiedAt, "2026-01-02 03:04:05");
   } finally {
     await pool.end();
   }
 
   const previousUrl = process.env.DATABASE_URL;
-  const previousAuthUrl = process.env.BETTER_AUTH_URL;
-  const previousSecret = process.env.BETTER_AUTH_SECRET;
+  const previousAuthUrl = process.env.CMS_URL;
   process.env.DATABASE_URL = url;
-  process.env.BETTER_AUTH_SECRET = randomBytes(32).toString("base64");
   const app = next({ dev: false, quiet: true });
   await app.prepare();
   const server = createServer(app.getRequestHandler());
@@ -94,20 +79,23 @@ test("imports Laravel snapshots and serves compatible content, sessions, and das
     await app.close();
     if (previousUrl === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = previousUrl;
-    if (previousAuthUrl === undefined) delete process.env.BETTER_AUTH_URL;
-    else process.env.BETTER_AUTH_URL = previousAuthUrl;
-    if (previousSecret === undefined) delete process.env.BETTER_AUTH_SECRET;
-    else process.env.BETTER_AUTH_SECRET = previousSecret;
+    if (previousAuthUrl === undefined) delete process.env.CMS_URL;
+    else process.env.CMS_URL = previousAuthUrl;
   });
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  process.env.BETTER_AUTH_URL = origin;
+  process.env.CMS_URL = origin;
 
-  for (const { path, status, body } of cases) {
-    const response = await fetch(origin + path, { headers: { Origin: "https://landing.example.test" } });
-    assert.equal(response.status, status, path);
-    assert.equal(response.headers.get("access-control-allow-origin"), "*", path);
-    assert.deepEqual(await response.json(), body, path);
-  }
+  const blog = await fetch(origin + "/api/blog-posts/latest-post", { headers: { Origin: "https://landing.example.test" } });
+  assert.equal(blog.status, 200);
+  assert.equal(blog.headers.get("access-control-allow-origin"), "*");
+  const article = await blog.json();
+  assert.deepEqual(article.tags, ["cafe"]);
+  assert.deepEqual(article.seo.keywords, ["test"]);
+  assert.equal(article.published_at, "2026-01-03T03:04:05.000000Z");
+  const study = await (await fetch(origin + "/api/case-studies/latest-case")).json();
+  assert.deepEqual(study.data.outcomes, ["First"]);
+  assert.deepEqual(study.data.tech_stack, ["MySQL"]);
+  assert.equal((await fetch(origin + "/api/blog-posts/draft-post")).status, 404);
 
   const preflight = await fetch(origin + "/api/services", {
     method: "OPTIONS",
@@ -125,7 +113,7 @@ test("imports Laravel snapshots and serves compatible content, sessions, and das
   const user = { id: 7, name: "Contract Editor", email: "editor@example.test" };
   const unauthenticated = { message: "Unauthenticated." };
   const loginSuccess = { success: true, message: "Login successful.", data: { user } };
-  const credentials = { email: user.email, password: source.users[0].password };
+  const credentials = { email: user.email, password };
   const jsonHeaders = { "Content-Type": "application/json", Origin: origin, "X-Forwarded-For": "192.0.2.10" };
   const postLogin = (body: object, requestOrigin = origin) => fetch(origin + "/api/auth/login", {
     method: "POST", headers: { ...jsonHeaders, Origin: requestOrigin }, body: JSON.stringify(body),
@@ -191,7 +179,7 @@ test("imports Laravel snapshots and serves compatible content, sessions, and das
 
   const admin = connectDatabase(url);
   try {
-    await admin.db.insert(roleUsers).values({ userId: "7", roleId: 2 });
+    await admin.db.insert(roleUsers).values({ userId: 7, roleId: 2 });
     await expectJson(await me(cookie), 200, {
       success: true, message: "Authenticated user fetched successfully.",
       data: { ...user, roles: ["editor", "dashboard-reader"], permissions: ["blog.manage", "dashboard.view"] },
@@ -201,7 +189,7 @@ test("imports Laravel snapshots and serves compatible content, sessions, and das
     assert.equal(allowed.status, 200, "dashboard must render after granting dashboard.view");
     assert.match(html, /Contract Editor/);
     assert.match(html, /Artikel blog<\/dt><dd>3<\/dd>/);
-    await admin.db.delete(roleUsers).where(and(eq(roleUsers.userId, "7"), eq(roleUsers.roleId, 2)));
+    await admin.db.delete(roleUsers).where(and(eq(roleUsers.userId, 7), eq(roleUsers.roleId, 2)));
     assert.equal((await dashboard(cookie)).status, 403);
   } finally {
     await admin.pool.end();

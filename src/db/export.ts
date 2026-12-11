@@ -1,54 +1,29 @@
-import { and, asc, eq, sql } from "drizzle-orm";
-import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import { asc } from "drizzle-orm";
+import type { CmsDatabase } from "./client";
 import { decryptAiKey } from "../ai/config";
-import { accounts, menus, menuRoles, permissions, permissionRoles, roles, roleUsers, users } from "./access-schema";
+import { menus, menuRoles, permissions, permissionRoles, roles, roleUsers, users } from "./access-schema";
 import { contentTables } from "./import-content";
 import { aiConfigs, mediaRedirects } from "./media-ai-schema";
 
 const readSnapshot = { isolationLevel: "repeatable read", accessMode: "read only" } as const;
 
-export async function exportContent(db: NodePgDatabase) {
+export async function exportContent(db: CmsDatabase) {
   return db.transaction(async (tx) => {
-    await tx.execute(sql`set local time zone 'UTC'`);
     const snapshot: Record<string, unknown[]> = {};
     for (const [name, table] of Object.entries(contentTables)) {
-      const rows = await tx.select().from(table).orderBy(asc(table.id));
-      snapshot[name] = rows.map((row) => {
-        const values: Record<string, unknown> = { ...row };
-        for (const column of ["created_at", "updated_at", "published_at"]) {
-          const timestamp = values[column];
-          if (typeof timestamp === "string") values[column] = timestamp.replace(/\+00(?::00)?$/, "");
-        }
-        return values;
-      });
+      snapshot[name] = await tx.select().from(table).orderBy(asc(table.id));
     }
     snapshot.media_redirects = await tx.select().from(mediaRedirects).orderBy(asc(mediaRedirects.path));
     return snapshot;
   }, readSnapshot);
 }
 
-function legacyId(id: string) {
-  const number = Number(id);
-  if (!Number.isSafeInteger(number) || number < 1 || String(number) !== id) {
-    throw new Error("User ID cannot be represented in a legacy access snapshot.");
-  }
-  return number;
-}
-
-export async function exportAccess(db: NodePgDatabase) {
+export async function exportAccess(db: CmsDatabase) {
   return db.transaction(async (tx) => {
-    const records = await tx.select({
-      id: users.id, name: users.name, email: users.email, legacy_email: users.legacyEmail,
-      email_verified: users.emailVerified, email_verified_at: users.legacyEmailVerifiedAt,
-      password: accounts.password,
-    }).from(users).leftJoin(accounts,
-      and(eq(accounts.userId, users.id), eq(accounts.accountId, users.id), eq(accounts.providerId, "credential")))
-      .orderBy(asc(users.id));
-    const legacyUsers = records.map(({ id, name, email, legacy_email, email_verified, email_verified_at, password }) => {
-      if (!password) throw new Error("User is missing a password credential.");
-      return { id: legacyId(id), name, email: legacy_email ?? email, email_verified,
-        email_verified_at: email_verified_at?.toISOString().replace("T", " ").replace(/(?:\.000)?Z$/, "") ?? null, password };
-    }).sort((a, b) => a.id - b.id);
+    const records = await tx.select().from(users).orderBy(asc(users.id));
+    const legacyUsers = records.map(({ id, name, email, emailVerifiedAt, password }) => ({
+      id, name, email, email_verified: emailVerifiedAt !== null, email_verified_at: emailVerifiedAt, password,
+    }));
     const legacyRoles = await tx.select({
       id: roles.id, name: roles.name, slug: roles.slug, description: roles.description, is_active: roles.isActive,
     }).from(roles).orderBy(asc(roles.id));
@@ -66,15 +41,14 @@ export async function exportAccess(db: NodePgDatabase) {
       .from(menuRoles).orderBy(asc(menuRoles.menuId), asc(menuRoles.roleId));
     return {
       users: legacyUsers, roles: legacyRoles, permissions: legacyPermissions,
-      role_user: userRoles.map((row) => ({ ...row, user_id: legacyId(row.user_id) }))
-        .sort((a, b) => a.user_id - b.user_id || a.role_id - b.role_id),
+      role_user: userRoles,
       permission_role: rolePermissions,
       menus: menuRecords, menu_role: rolesByMenu,
     };
   }, readSnapshot);
 }
 
-export async function exportAi(db: NodePgDatabase) {
+export async function exportAi(db: CmsDatabase) {
   const rows = await db.select().from(aiConfigs).orderBy(asc(aiConfigs.id));
   return rows.map((row) => ({
     id: row.id, model_name: row.name, base_url: row.baseUrl, api_key: decryptAiKey(row.encryptedKey),

@@ -1,4 +1,4 @@
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import type { z } from "zod";
 import { accessForms, menuTarget } from "../auth/access-admin";
 import type { getAccess } from "../auth/access";
@@ -23,9 +23,13 @@ type MenuInput = z.output<typeof accessForms.menus>;
 
 export async function saveRole({ permissionIds, menuIds, ...fields }: RoleInput, id: number | null) {
   return database().transaction(async (tx) => {
-    const [role] = id === null
-      ? await tx.insert(roles).values(fields).returning()
-      : await tx.update(roles).set(fields).where(eq(roles.id, id)).returning();
+    if (id === null) {
+      const [created] = await tx.insert(roles).values(fields).$returningId();
+      id = created.id;
+    } else {
+      await tx.update(roles).set(fields).where(eq(roles.id, id));
+    }
+    const [role] = await tx.select().from(roles).where(eq(roles.id, id));
     if (!role) return null;
     await tx.delete(permissionRoles).where(eq(permissionRoles.roleId, role.id));
     await tx.delete(menuRoles).where(eq(menuRoles.roleId, role.id));
@@ -36,19 +40,23 @@ export async function saveRole({ permissionIds, menuIds, ...fields }: RoleInput,
 }
 
 export async function savePermission(fields: PermissionInput, id: number | null) {
-  const db = database();
-  const [row] = id === null
-    ? await db.insert(permissions).values(fields).returning()
-    : await db.update(permissions).set(fields).where(eq(permissions.id, id)).returning();
-  return row;
+  return database().transaction(async (tx) => {
+    if (id === null) {
+      const [created] = await tx.insert(permissions).values(fields).$returningId();
+      id = created.id;
+    } else {
+      await tx.update(permissions).set(fields).where(eq(permissions.id, id));
+    }
+    const [row] = await tx.select().from(permissions).where(eq(permissions.id, id));
+    return row;
+  });
 }
 
 export async function saveMenu({ roleIds, ...fields }: MenuInput, id: number | null) {
   return database().transaction(async (tx) => {
     // Serialize changes to the parent tree so concurrent edits cannot introduce a cycle.
-    await tx.execute(sql`lock table ${menus} in share row exclusive mode`);
+    const rows = await tx.select({ id: menus.id, parentId: menus.parentId }).from(menus).orderBy(asc(menus.id)).for("update");
     if (fields.parentId !== null) {
-      const rows = await tx.select({ id: menus.id, parentId: menus.parentId }).from(menus);
       const parents = new Map(rows.map((row) => [row.id, row.parentId]));
       const seen = new Set(id === null ? [] : [id]);
       let parent: number | null = fields.parentId;
@@ -58,9 +66,13 @@ export async function saveMenu({ roleIds, ...fields }: MenuInput, id: number | n
         parent = parents.get(parent) ?? null;
       }
     }
-    const [menu] = id === null
-      ? await tx.insert(menus).values(fields).returning()
-      : await tx.update(menus).set(fields).where(eq(menus.id, id)).returning();
+    if (id === null) {
+      const [created] = await tx.insert(menus).values(fields).$returningId();
+      id = created.id;
+    } else {
+      await tx.update(menus).set(fields).where(eq(menus.id, id));
+    }
+    const [menu] = await tx.select().from(menus).where(eq(menus.id, id));
     if (!menu) return null;
     await tx.delete(menuRoles).where(eq(menuRoles.menuId, menu.id));
     if (roleIds.length) await tx.insert(menuRoles).values(roleIds.map((roleId) => ({ roleId, menuId: menu.id })));

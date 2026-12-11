@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { decryptAiKey, encryptAiKey, listAiConfigs, providerUrl, publicAiConfig } from "../../../../ai/config";
 import { adminJson, adminRequest } from "../../../../auth/admin";
@@ -79,28 +79,26 @@ export async function PUT(request: Request) {
   const { id, name, apiKey, createOnly } = parsed.data;
   const db = database();
   try {
-    const values = { name, baseUrl, updatedAt: new Date() };
-    let previousBase: string | undefined;
-    if (id && !apiKey) {
-      const [previous] = await db.select({ baseUrl: aiConfigs.baseUrl }).from(aiConfigs).where(eq(aiConfigs.id, id));
-      if (!previous) return adminJson({ message: "Konfigurasi AI tidak ditemukan." }, 404);
-      if (new URL(previous.baseUrl).origin !== new URL(baseUrl).origin) {
+    return await db.transaction(async (tx) => {
+      const values = { name, baseUrl, updatedAt: new Date() };
+      const [previous] = await tx.select(publicAiConfig).from(aiConfigs)
+        .where(id ? eq(aiConfigs.id, id) : eq(aiConfigs.name, name)).orderBy(aiConfigs.id).for("update");
+      if (id && !previous) return adminJson({ message: "Konfigurasi AI tidak ditemukan." }, 404);
+      if (previous && createOnly) return adminJson({ message: "Nama model sudah digunakan." }, 409);
+      if (previous && !apiKey && new URL(previous.baseUrl).origin !== new URL(baseUrl).origin) {
         return adminJson({ message: "Masukkan API key baru jika mengganti provider." }, 422);
       }
-      previousBase = previous.baseUrl;
-    }
-    if (id) {
-      const [config] = await db.update(aiConfigs).set({ ...values, ...(apiKey ? { encryptedKey: encryptAiKey(apiKey) } : {}) })
-        .where(and(eq(aiConfigs.id, id), previousBase ? eq(aiConfigs.baseUrl, previousBase) : undefined)).returning(publicAiConfig);
-      return config ? adminJson({ data: config }) : adminJson({ message: "Konfigurasi AI tidak ditemukan." }, 404);
-    }
-    const encryptedKey = encryptAiKey(apiKey!);
-    const insert = db.insert(aiConfigs).values({ ...values, encryptedKey });
-    const [config] = await (createOnly ? insert
-      : insert.onConflictDoUpdate({ target: aiConfigs.name, set: { ...values, encryptedKey } })).returning(publicAiConfig);
-    return config ? adminJson({ data: config }) : adminJson({ message: "Konfigurasi AI tidak ditemukan." }, 404);
+      const encryptedKey = apiKey ? encryptAiKey(apiKey) : undefined;
+      if (previous) {
+        await tx.update(aiConfigs).set({ ...values, encryptedKey }).where(eq(aiConfigs.id, previous.id));
+        return adminJson({ data: { id: previous.id, name, baseUrl } });
+      }
+      const [config] = await tx.insert(aiConfigs).values({ ...values, encryptedKey: encryptedKey!, createdAt: new Date() })
+        .$returningId();
+      return adminJson({ data: { id: config.id, name, baseUrl } });
+    });
   } catch (error) {
-    if ((error as { cause?: { code?: string } }).cause?.code === "23505") {
+    if ((error as { cause?: { code?: string } }).cause?.code === "ER_DUP_ENTRY") {
       return adminJson({ message: "Nama model sudah digunakan." }, 409);
     }
     return adminJson({ message: "Konfigurasi AI gagal disimpan." }, 503);
@@ -112,6 +110,6 @@ export async function DELETE(request: Request) {
   if (actor instanceof Response) return actor;
   const body = z.object({ id: z.number().int().positive() }).safeParse(await request.json().catch(() => null));
   if (!body.success) return adminJson({ message: "ID konfigurasi tidak valid." }, 422);
-  const rows = await database().delete(aiConfigs).where(eq(aiConfigs.id, body.data.id)).returning({ id: aiConfigs.id });
-  return rows.length ? adminJson({ success: true }) : adminJson({ message: "Konfigurasi AI tidak ditemukan." }, 404);
+  const [result] = await database().delete(aiConfigs).where(eq(aiConfigs.id, body.data.id));
+  return result.affectedRows ? adminJson({ success: true }) : adminJson({ message: "Konfigurasi AI tidak ditemukan." }, 404);
 }

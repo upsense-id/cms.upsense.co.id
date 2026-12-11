@@ -1,103 +1,70 @@
-import { bigint, bigserial, boolean, index, integer, pgTable, primaryKey, text, timestamp, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { bigint, boolean, int, mysqlTable, text, timestamp, varchar, type AnyMySqlColumn } from "drizzle-orm/mysql-core";
 
-const date = () => timestamp({ withTimezone: true, mode: "date" });
-const dates = () => ({
-  createdAt: date().notNull().defaultNow(),
-  updatedAt: date().notNull().defaultNow(),
+const id = (name?: string) => bigint(name ?? "", { mode: "number", unsigned: true });
+const autoId = () => id().autoincrement().primaryKey();
+const date = (name: string) => timestamp(name, { mode: "string" });
+const line = (name?: string) => varchar(name ?? "", { length: 255 });
+
+export const users = mysqlTable("users", {
+  id: autoId(),
+  name: line().notNull(),
+  email: line().notNull(),
+  password: line().notNull(),
+  emailVerifiedAt: date("email_verified_at"),
 });
 
-export const users = pgTable("auth_users", {
-  id: text().primaryKey(),
-  name: text().notNull(),
-  email: text().notNull().unique(),
-  legacyEmail: text(),
-  // Keep the SQL name explicit so a reused Drizzle client can read this column after hot reload.
-  legacyEmailVerifiedAt: timestamp("legacyEmailVerifiedAt", { withTimezone: true, mode: "date" }),
-  emailVerified: boolean().notNull().default(false),
-  image: text(),
-  ...dates(),
+export const sessions = mysqlTable("next_cms_sessions", {
+  tokenHash: varchar("token_hash", { length: 64 }).primaryKey(),
+  userId: id("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
 });
 
-export const sessions = pgTable("auth_sessions", {
-  id: text().primaryKey(),
-  userId: text().notNull().references(() => users.id, { onDelete: "cascade" }),
-  token: text().notNull().unique(),
-  expiresAt: date().notNull(),
-  ipAddress: text(),
-  userAgent: text(),
-  ...dates(),
-}, (table) => [index().on(table.userId)]);
-
-export const accounts = pgTable("auth_accounts", {
-  id: text().primaryKey(),
-  userId: text().notNull().references(() => users.id, { onDelete: "cascade" }),
-  accountId: text().notNull(),
-  providerId: text().notNull(),
-  accessToken: text(),
-  refreshToken: text(),
-  idToken: text(),
-  accessTokenExpiresAt: date(),
-  refreshTokenExpiresAt: date(),
-  scope: text(),
-  password: text(),
-  ...dates(),
-}, (table) => [index().on(table.userId)]);
-
-export const verification = pgTable("auth_verification", {
-  id: text().primaryKey(),
-  identifier: text().notNull(),
-  value: text().notNull(),
-  expiresAt: date().notNull(),
-  ...dates(),
-}, (table) => [index().on(table.identifier)]);
-
-export const rateLimit = pgTable("auth_rate_limit", {
-  id: text().primaryKey(),
-  key: text().notNull().unique(),
-  count: integer().notNull(),
-  lastRequest: bigint({ mode: "number" }).notNull(),
+export const rateLimits = mysqlTable("next_cms_rate_limits", {
+  key: varchar({ length: 64 }).primaryKey(),
+  attempts: int().notNull(),
+  expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
 });
 
-export const roles = pgTable("roles", {
-  id: bigserial({ mode: "number" }).primaryKey(),
-  name: text().notNull().unique(),
-  slug: text().notNull().unique(),
+export const roles = mysqlTable("roles", {
+  id: autoId(),
+  name: line().notNull().unique(),
+  slug: line().notNull().unique(),
   description: text(),
-  isActive: boolean().notNull().default(true),
+  isActive: boolean("is_active").notNull().default(true),
 });
 
-export const permissions = pgTable("permissions", {
-  id: bigserial({ mode: "number" }).primaryKey(),
-  name: text().notNull().unique(),
-  slug: text().notNull().unique(),
-  group: text(),
+export const permissions = mysqlTable("permissions", {
+  id: autoId(),
+  name: line().notNull().unique(),
+  slug: line().notNull().unique(),
+  group: line(),
   description: text(),
 });
 
-export const roleUsers = pgTable("role_user", {
-  userId: text().notNull().references(() => users.id, { onDelete: "cascade" }),
-  roleId: bigint({ mode: "number" }).notNull().references(() => roles.id, { onDelete: "cascade" }),
-}, (table) => [primaryKey({ columns: [table.userId, table.roleId] })]);
+export const roleUsers = mysqlTable("role_user", {
+  userId: id("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  roleId: id("role_id").notNull().references(() => roles.id, { onDelete: "cascade" }),
+});
 
-export const permissionRoles = pgTable("permission_role", {
-  roleId: bigint({ mode: "number" }).notNull().references(() => roles.id, { onDelete: "cascade" }),
-  permissionId: bigint({ mode: "number" }).notNull().references(() => permissions.id, { onDelete: "cascade" }),
-}, (table) => [primaryKey({ columns: [table.roleId, table.permissionId] })]);
+export const permissionRoles = mysqlTable("permission_role", {
+  roleId: id("role_id").notNull().references(() => roles.id, { onDelete: "cascade" }),
+  permissionId: id("permission_id").notNull().references(() => permissions.id, { onDelete: "cascade" }),
+});
 
-export const menus = pgTable("menus", {
-  id: bigserial({ mode: "number" }).primaryKey(),
-  parentId: bigint({ mode: "number" }).references((): AnyPgColumn => menus.id, { onDelete: "set null" }),
-  permissionId: bigint({ mode: "number" }).references(() => permissions.id, { onDelete: "set null" }),
-  title: text().notNull(),
-  slug: text().notNull().unique(),
-  route: text(),
-  url: text(),
-  icon: text(),
-  sortOrder: integer().notNull().default(0),
-  isActive: boolean().notNull().default(true),
-}, (table) => [index().on(table.parentId, table.sortOrder)]);
+export const menus = mysqlTable("menus", {
+  id: autoId(),
+  parentId: id("parent_id").references((): AnyMySqlColumn => menus.id, { onDelete: "set null" }),
+  permissionId: id("permission_id").references(() => permissions.id, { onDelete: "set null" }),
+  title: line().notNull(),
+  slug: line().notNull().unique(),
+  route: line(),
+  url: line(),
+  icon: line(),
+  sortOrder: int("sort_order").notNull().default(0),
+  isActive: boolean("is_active").notNull().default(true),
+});
 
-export const menuRoles = pgTable("menu_role", {
-  menuId: bigint({ mode: "number" }).notNull().references(() => menus.id, { onDelete: "cascade" }),
-  roleId: bigint({ mode: "number" }).notNull().references(() => roles.id, { onDelete: "cascade" }),
-}, (table) => [primaryKey({ columns: [table.menuId, table.roleId] })]);
+export const menuRoles = mysqlTable("menu_role", {
+  menuId: id("menu_id").notNull().references(() => menus.id, { onDelete: "cascade" }),
+  roleId: id("role_id").notNull().references(() => roles.id, { onDelete: "cascade" }),
+});

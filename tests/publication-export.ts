@@ -2,11 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { PGlite } from "@electric-sql/pglite";
-import { unaccent } from "@electric-sql/pglite/contrib/unaccent";
-import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { eq, sql } from "drizzle-orm";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { apiDate } from "../src/api/http";
 import { encryptAiKey } from "../src/ai/config";
 import { connectDatabase } from "../src/db/client";
@@ -15,6 +11,7 @@ import { replaceAccess } from "../src/db/import-access";
 import { replaceContent } from "../src/db/import-content";
 import { aiConfigs, mediaRedirects } from "../src/db/media-ai-schema";
 import { blogPosts } from "../src/db/schema";
+import { createTestDatabase } from "./mysql";
 import { records } from "../src/content/queries";
 import type { ContentKind } from "../src/content/kinds";
 
@@ -150,22 +147,22 @@ export async function verifyPublicationAndExport(origin: string, url: string, co
     await expect(await call("/api/admin/content/service", "DELETE", { id: serviceId, updated_at: await version("service", serviceId) }), 200);
 
     // The HTTP mock returns local URLs. Use Blob-shaped values for the portable snapshot check.
-    await db.update(mediaRedirects).set({ blobUrl: sql`'https://fixture.public.blob.vercel-storage.com/' || path` });
-    const exportKey = randomBytes(32).toString("base64");
-    const restoreKey = randomBytes(32).toString("base64");
-    const oldKey = process.env.CMS_AI_KEY;
-    process.env.CMS_AI_KEY = exportKey;
+    await db.update(mediaRedirects).set({ blobUrl: sql`concat('https://fixture.public.blob.vercel-storage.com/', path)` });
+    const exportKey = "base64:" + randomBytes(32).toString("base64");
+    const restoreKey = "base64:" + randomBytes(32).toString("base64");
+    const oldKey = process.env.LARAVEL_APP_KEY;
+    process.env.LARAVEL_APP_KEY = exportKey;
     try {
       await db.insert(aiConfigs).values({
         name: "fixture", baseUrl: "https://api.openai.com/v1", encryptedKey: encryptAiKey("fixture-export-secret"),
       });
     } finally {
-      if (oldKey === undefined) delete process.env.CMS_AI_KEY;
-      else process.env.CMS_AI_KEY = oldKey;
+      if (oldKey === undefined) delete process.env.LARAVEL_APP_KEY;
+      else process.env.LARAVEL_APP_KEY = oldKey;
     }
     const runExport = async (kind: string) => {
       const result = await promisify(execFile)(process.execPath, ["--import", "tsx", "scripts/export.ts", kind], {
-        env: { ...process.env, DATABASE_URL: url, CMS_AI_KEY: exportKey },
+        env: { ...process.env, DATABASE_URL: url, LARAVEL_APP_KEY: exportKey },
       });
       return JSON.parse(result.stdout);
     };
@@ -178,33 +175,28 @@ export async function verifyPublicationAndExport(origin: string, url: string, co
     assert.equal(access.users[0].email_verified_at, "2026-01-02 03:04:05");
     assert.equal(ai[0].api_key, "fixture-export-secret");
 
-    const pg = await PGlite.create({ extensions: { unaccent } });
-    const socket = new PGLiteSocketServer({ db: pg, host: "127.0.0.1", port: 0, maxConnections: 4 });
-    await socket.start();
-    const restoreUrl = `postgresql://postgres:postgres@${socket.getServerConn()}/postgres?sslmode=disable`;
+    const { url: restoreUrl, cleanup } = await createTestDatabase();
     const restore = connectDatabase(restoreUrl);
     try {
-      await migrate(restore.db, { migrationsFolder: "./drizzle" });
       await replaceContent(restore.db, content);
       await replaceAccess(restore.db, access);
       const restoreAi = promisify(execFile)(process.execPath, ["--import", "tsx", "scripts/import-ai.ts"], {
-        env: { ...process.env, DATABASE_URL: restoreUrl, CMS_AI_KEY: restoreKey, AI_PROVIDER_ORIGINS: "https://api.openai.com" },
+        env: { ...process.env, DATABASE_URL: restoreUrl, LARAVEL_APP_KEY: restoreKey, AI_PROVIDER_ORIGINS: "https://api.openai.com" },
       });
       restoreAi.child.stdin!.end(JSON.stringify(ai));
       await restoreAi;
       assert.deepEqual(await exportContent(restore.db), content);
       assert.deepEqual(await exportAccess(restore.db), access);
-      const previous = process.env.CMS_AI_KEY;
-      process.env.CMS_AI_KEY = restoreKey;
+      const previous = process.env.LARAVEL_APP_KEY;
+      process.env.LARAVEL_APP_KEY = restoreKey;
       try { assert.deepEqual(await exportAi(restore.db), ai); }
       finally {
-        if (previous === undefined) delete process.env.CMS_AI_KEY;
-        else process.env.CMS_AI_KEY = previous;
+        if (previous === undefined) delete process.env.LARAVEL_APP_KEY;
+        else process.env.LARAVEL_APP_KEY = previous;
       }
     } finally {
       await restore.pool.end();
-      await socket.stop();
-      await pg.close();
+      await cleanup();
     }
   } finally {
     await pool.end();

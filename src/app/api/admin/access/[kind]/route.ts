@@ -20,8 +20,8 @@ async function write(request: Request, { params }: Context) {
   try {
     if (request.method === "DELETE" && id !== null) {
       const table = { roles, permissions, menus }[kind];
-      const removed = await database().delete(table).where(eq(table.id, id)).returning({ id: table.id });
-      return removed.length ? adminJson({ id }) : adminJson({ message: "Data tidak ditemukan." }, 404);
+      const [removed] = await database().delete(table).where(eq(table.id, id));
+      return removed.affectedRows ? adminJson({ id }) : adminJson({ message: "Data tidak ditemukan." }, 404);
     }
     const body: unknown = await request.json().catch(() => null);
     const save = async () => {
@@ -40,8 +40,8 @@ async function write(request: Request, { params }: Context) {
     }
     const cause = error instanceof Error ? error.cause : undefined;
     const code = cause && typeof cause === "object" && "code" in cause ? cause.code : null;
-    if (code === "23505") return adminJson({ message: "Nama atau slug sudah digunakan." }, 409);
-    if (code === "23503") return adminJson({ message: "Relasi yang dipilih sudah tidak tersedia." }, 422);
+    if (code === "ER_DUP_ENTRY") return adminJson({ message: "Nama atau slug sudah digunakan." }, 409);
+    if (code === "ER_NO_REFERENCED_ROW_2") return adminJson({ message: "Relasi yang dipilih sudah tidak tersedia." }, 422);
     throw error;
   }
 }
